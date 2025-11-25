@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Visor CAD Web</title>
+  <style>
+    /* --- ESTILOS GENERALES --- */
+    body { font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; margin: 0; padding: 0; display: flex; flex-direction: column; height: 100vh; background-color: #f0f2f5; overflow: hidden; }
+    
+    /* --- BARRA SUPERIOR --- */
+    .top-bar { background: white; padding: 10px 20px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); display: flex; justify-content: space-between; align-items: center; z-index: 10; }
+    .file-controls { display: flex; gap: 10px; align-items: center; }
+    .tools { display: flex; gap: 5px; }
+    
+    button { padding: 8px 12px; border: 1px solid #ccc; background: #fff; border-radius: 4px; cursor: pointer; transition: background 0.2s; font-size: 13px; }
+    button:hover { background: #eef; border-color: #007bff; }
+    button.active { background: #007bff; color: white; border-color: #0056b3; }
+    button.danger { color: #dc3545; border-color: #dc3545; }
+    button.danger:hover { background: #fff5f5; }
+    
+    /* --- ÁREA DE DIBUJO --- */
+    #canvas-container { flex-grow: 1; position: relative; background-image: radial-gradient(#ddd 1px, transparent 1px); background-size: 20px 20px; overflow: hidden; cursor: grab; }
+    #canvas-container:active { cursor: grabbing; }
+    
+    svg { width: 100%; height: 100%; display: block; }
+    
+    /* Elementos del SVG */
+    .cad-element { transition: stroke-width 0.1s; vector-effect: non-scaling-stroke; }
+    .cad-element:hover { stroke: #ff9800; stroke-width: 3px; }
+    .selected { stroke: #ff0000 !important; stroke-dasharray: 5,5; stroke-width: 2px !important; }
+
+    /* --- PANEL DE PROPIEDADES --- */
+    #properties-panel {
+      position: absolute; top: 60px; right: 20px; width: 220px;
+      background: rgba(255, 255, 255, 0.95); backdrop-filter: blur(5px);
+      padding: 15px; border-radius: 8px;
+      box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+      display: none; z-index: 100;
+    }
+    .prop-row { margin-bottom: 10px; }
+    .prop-row label { display: block; font-size: 12px; margin-bottom: 3px; font-weight: bold; color: #555; }
+    .prop-row input { width: 100%; padding: 5px; border: 1px solid #ccc; border-radius: 3px; }
+
+    /* --- LOADER --- */
+    #loader { display: none; position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); background: rgba(0,0,0,0.7); color: white; padding: 20px; border-radius: 8px; z-index: 1000; }
+  </style>
+</head>
+<body>
+
+  <div class="top-bar">
+    <div class="file-controls">
+      <input type="file" id="fileInput" accept=".dxf,.svg,.dwg">
+      <button onclick="uploadFile()" style="background: #28a745; color: white; border: none;">📂 Cargar</button>
+      <button onclick="exportSVG()">💾 Exportar SVG</button>
+    </div>
+    
+    <div class="tools">
+      <button onclick="setTool('select')" id="btn-select" class="active">Puntero</button>
+      <button onclick="autoZoom()">🔍 Centrar Vista</button>
+      <button onclick="clearCanvas()" class="danger">Limpiar</button>
+    </div>
+  </div>
+
+  <div id="canvas-container">
+    <svg id="drawingCanvas" xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="xMidYMid meet"></svg>
+  </div>
+
+  <div id="properties-panel">
+    <h4 style="margin-top:0">Propiedades</h4>
+    <div class="prop-row">
+      <label>Color (Stroke)</label>
+      <input type="color" id="prop-color" onchange="updateElement('stroke', this.value)">
+    </div>
+    <div class="prop-row">
+      <label>Grosor</label>
+      <input type="number" id="prop-width" min="1" max="50" onchange="updateElement('stroke-width', this.value)">
+    </div>
+    <button onclick="deleteSelected()" style="width:100%" class="danger">Eliminar Elemento</button>
+    <button onclick="closePanel()" style="width:100%; margin-top:5px;">Cerrar</button>
+  </div>
+
+  <div id="loader">Procesando archivo...</div>
+
+  <script>
+    // --- ESTADO GLOBAL ---
+    let drawingData = []; // Aquí guardamos los datos "puros" (x1, y1, etc.)
+    let selectedElement = null; // Elemento DOM seleccionado
+    let selectedDataIndex = -1; // Índice en el array
+    
+    // Variables para el ViewBox (Zoom/Pan)
+    let vbX = 0, vbY = 0, vbW = 1000, vbH = 1000;
+    let isPanning = false;
+    let startPanX = 0, startPanY = 0;
+
+    // --- 1. CARGA DE ARCHIVOS ---
+    function uploadFile() {
+      const input = document.getElementById('fileInput');
+      if (input.files.length === 0) return alert("Selecciona un archivo");
+      
+      const file = input.files[0];
+      const reader = new FileReader();
+      
+      document.getElementById('loader').style.display = 'block';
+
+      reader.onload = function(e) {
+        // Quitamos la cabecera "data:application...;base64,"
+        const base64 = e.target.result.split(',')[1];
+        
+        google.script.run
+          .withSuccessHandler(onUploadSuccess)
+          .withFailureHandler(onUploadError)
+          .handleFileUpload({ file: base64, filename: file.name });
+      };
+      
+      reader.readAsDataURL(file);
+    }
+
+    function onUploadSuccess(response) {
+      document.getElementById('loader').style.display = 'none';
+      if (!response.success) return alert("Error en servidor: " + response.error);
+
+      // Agregamos los nuevos elementos
+      drawingData = response.content.elements;
+      renderAll();
+      autoZoom(); // <--- IMPORTANTE: Ajusta la cámara al cargar
+    }
+
+    function onUploadError(e) {
+      document.getElementById('loader').style.display = 'none';
+      alert("Error de conexión: " + e);
+    }
+
+    // --- 2. RENDERIZADO (DIBUJAR EN SVG) ---
+    function renderAll() {
+      const svg = document.getElementById('drawingCanvas');
+      svg.innerHTML = ''; // Limpiar
+
+      drawingData.forEach((el, index) => {
+        let shape;
+        
+        // Crear elemento SVG según tipo
+        if (el.type === 'line') {
+          shape = document.createElementNS("http://www.w3.org/2000/svg", "line");
+          shape.setAttribute("x1", el.x1); shape.setAttribute("y1", el.y1);
+          shape.setAttribute("x2", el.x2); shape.setAttribute("y2", el.y2);
+        } else if (el.type === 'circle') {
+          shape = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+          shape.setAttribute("cx", el.cx); shape.setAttribute("cy", el.cy);
+          shape.setAttribute("r", el.r);
+        } else if (el.type === 'rect') {
+          shape = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+          shape.setAttribute("x", el.x); shape.setAttribute("y", el.y);
+          shape.setAttribute("width", el.width); shape.setAttribute("height", el.height);
+        }
+
+        if (shape) {
+          // Atributos comunes
+          shape.setAttribute("stroke", el.stroke || "#000000");
+          shape.setAttribute("stroke-width", el['stroke-width'] || 1);
+          shape.setAttribute("fill", el.fill || "none");
+          shape.setAttribute("class", "cad-element");
+          
+          // Evento de clic para seleccionar
+          shape.addEventListener('click', (ev) => {
+            ev.stopPropagation(); // Evitar pan
+            selectElement(shape, index);
+          });
+
+          svg.appendChild(shape);
+        }
+      });
+    }
+
+    // --- 3. SISTEMA DE CÁMARA (ZOOM/PAN ROBUSTO) ---
+    
+    function updateViewBox() {
+      const svg = document.getElementById('drawingCanvas');
+      svg.setAttribute('viewBox', `${vbX} ${vbY} ${vbW} ${vbH}`);
+    }
+
+    function autoZoom() {
+      if (drawingData.length === 0) return;
+
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+
+      // Calcular límites de todos los objetos
+      drawingData.forEach(el => {
+        if (el.type === 'line') {
+          minX = Math.min(minX, el.x1, el.x2); maxX = Math.max(maxX, el.x1, el.x2);
+          minY = Math.min(minY, el.y1, el.y2); maxY = Math.max(maxY, el.y1, el.y2);
+        } else if (el.type === 'circle') {
+          minX = Math.min(minX, el.cx - el.r); maxX = Math.max(maxX, el.cx + el.r);
+          minY = Math.min(minY, el.cy - el.r); maxY = Math.max(maxY, el.cy + el.r);
+        }
+        // ... agregar lógica rect si es necesario
+      });
+
+      if (minX === Infinity) return;
+
+      // Añadir margen del 10%
+      const width = maxX - minX;
+      const height = maxY - minY;
+      const padding = Math.max(width, height) * 0.1;
+
+      vbX = minX - padding;
+      vbY = minY - padding;
+      vbW = width + (padding * 2);
+      vbH = height + (padding * 2);
+
+      updateViewBox();
+    }
+
+    // Zoom con Rueda del Mouse
+    const container = document.getElementById('canvas-container');
+    container.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const zoomFactor = 1.1;
+      const direction = e.deltaY > 0 ? 1 : -1;
+      
+      if (direction > 0) { // Alejar
+        vbW *= zoomFactor;
+        vbH *= zoomFactor;
+        vbX -= (vbW * 0.05); // Ajuste ligero de centro
+        vbY -= (vbH * 0.05);
+      } else { // Acercar
+        vbW /= zoomFactor;
+        vbH /= zoomFactor;
+        vbX += (vbW * 0.05);
+        vbY += (vbH * 0.05);
+      }
+      updateViewBox();
+    });
+
+    // Paneo (Arrastrar con clic)
+    container.addEventListener('mousedown', (e) => {
+      if (e.target.tagName !== 'svg' && e.target.id !== 'canvas-container') return;
+      isPanning = true;
+      startPanX = e.clientX;
+      startPanY = e.clientY;
+      container.style.cursor = 'grabbing';
+    });
+
+    window.addEventListener('mousemove', (e) => {
+      if (!isPanning) return;
+      e.preventDefault();
+      
+      const dx = e.clientX - startPanX;
+      const dy = e.clientY - startPanY;
+      
+      // Convertir píxeles de pantalla a unidades SVG
+      const svg = document.getElementById('drawingCanvas');
+      const ratioX = vbW / svg.clientWidth;
+      const ratioY = vbH / svg.clientHeight;
+      
+      vbX -= dx * ratioX;
+      vbY -= dy * ratioY;
+      
+      startPanX = e.clientX;
+      startPanY = e.clientY;
+      
+      updateViewBox();
+    });
+
+    window.addEventListener('mouseup', () => {
+      isPanning = false;
+      container.style.cursor = 'grab';
+    });
+
+    // --- 4. SELECCIÓN Y PROPIEDADES ---
+    function selectElement(domEl, index) {
+      // Quitar selección anterior
+      if (selectedElement) selectedElement.classList.remove('selected');
+      
+      // Nueva selección
+      selectedElement = domEl;
+      selectedDataIndex = index;
+      selectedElement.classList.add('selected');
+      
+      // Mostrar panel
+      const panel = document.getElementById('properties-panel');
+      panel.style.display = 'block';
+      
+      // Llenar inputs
+      const data = drawingData[index];
+      document.getElementById('prop-color').value = data.stroke || '#000000';
+      document.getElementById('prop-width').value = data['stroke-width'] || 1;
+    }
+
+    function updateElement(prop, value) {
+      if (selectedDataIndex === -1) return;
+      
+      // Actualizar datos
+      drawingData[selectedDataIndex][prop] = value;
+      // Actualizar DOM
+      selectedElement.setAttribute(prop, value);
+    }
+    
+    function deleteSelected() {
+      if (selectedDataIndex === -1) return;
+      drawingData.splice(selectedDataIndex, 1);
+      renderAll();
+      closePanel();
+    }
+
+    function closePanel() {
+      document.getElementById('properties-panel').style.display = 'none';
+      if (selectedElement) selectedElement.classList.remove('selected');
+      selectedElement = null;
+      selectedDataIndex = -1;
+    }
+
+    function clearCanvas() {
+      drawingData = [];
+      renderAll();
+    }
+
+    // --- 5. EXPORTAR ---
+    function exportSVG() {
+      const svgContent = document.getElementById('drawingCanvas').outerHTML;
+      const blob = new Blob([svgContent], {type: "image/svg+xml"});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "mi_dibujo_cad.svg";
+      a.click();
+    }
+    
+    // Inicializar SVG vacío con viewBox por defecto
+    updateViewBox();
+
+  </script>
+</body>
+</html>
